@@ -69,6 +69,8 @@ export interface PingMessage {
 export interface RejoinSessionMessage {
   type: 'rejoin_session';
   sessionId: string;
+  /** Stable slot id to restore — the peerId handed out on create/join. */
+  peerId: string;
 }
 
 export type InboundMessage =
@@ -92,6 +94,8 @@ export interface IceServer {
 export interface SessionCreatedMessage {
   type: 'session_created';
   sessionId: string;
+  /** Stable slot id for this membership — echoed back in rejoin_session. */
+  peerId: string;
   iceServers?: IceServer[];
   /** Echoed from create_session.mintUrl — forwarded to both tutor and viewer. */
   mintUrl?: string;
@@ -114,6 +118,8 @@ export interface SessionEndedMessage {
 export interface SessionRejoinedMessage {
   type: 'session_rejoined';
   sessionId: string;
+  /** The stable slot id that was restored. */
+  peerId: string;
   bufferedCount: number;
 }
 
