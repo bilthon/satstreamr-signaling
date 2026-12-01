@@ -249,7 +249,8 @@ wss.on('listening', () => {
 });
 
 wss.on('connection', (ws: WebSocket) => {
-  const peerId = crypto.randomUUID();
+  // Reassigned to the restored slot id on rejoin.
+  let peerId: string = crypto.randomUUID();
 
   logEvent({
     event: 'ws_connected',
@@ -326,6 +327,7 @@ wss.on('connection', (ws: WebSocket) => {
         const tutorCreatedMsg: SessionCreatedMessage = {
           type: 'session_created',
           sessionId: newSessionId,
+          peerId,
           iceServers: buildIceServers(peerId),
           ...(mintUrl ? { mintUrl } : {}),
           rateSatsPerInterval,
@@ -433,6 +435,7 @@ wss.on('connection', (ws: WebSocket) => {
         const viewerCreatedMsg: SessionCreatedMessage = {
           type: 'session_created',
           sessionId: sid,
+          peerId,
           iceServers: buildIceServers(peerId),
           ...(session.mintUrl ? { mintUrl: session.mintUrl } : {}),
           rateSatsPerInterval: session.rateSatsPerInterval ?? 2,
@@ -584,7 +587,7 @@ wss.on('connection', (ws: WebSocket) => {
       }
 
       case 'rejoin_session': {
-        const { sessionId: sid } = message;
+        const { sessionId: sid, peerId: slotId } = message;
         const session = sessions.get(sid);
         if (!session) {
           sendTo(ws, { type: 'error', code: 'SESSION_NOT_FOUND', message: `Session ${sid} not found or expired` }, peerId, sid);
@@ -601,83 +604,91 @@ wss.on('connection', (ws: WebSocket) => {
           break;
         }
 
-        // Find a disconnected peer slot to restore (grace period)
-        if (session.disconnectedPeers.size === 0) {
-          // No grace-period slots — check if session is full with active peers
-          if (session.peers.size >= 2) {
-            sendTo(ws, { type: 'error', code: 'SESSION_FULL' }, peerId, sid);
-            logEvent({
-              event: 'session_rejoin_rejected',
-              level: 'warn',
-              category: 'session',
-              sessionId: sid,
-              peerId,
-              details: {
-                reason: 'session_full',
-              },
-            });
-            break;
-          }
-          // Session has room but no grace slot — treat as a fresh join
-          // (edge case: session with 1 active peer and the rejoining peer is unexpected)
-        }
-
-        // Take the first grace-period slot
-        let rejoiningOldPeerId: string | undefined;
-        for (const pid of session.disconnectedPeers) {
-          rejoiningOldPeerId = pid;
+        const inGrace = slotId !== undefined && session.disconnectedPeers.has(slotId);
+        const inPeers = slotId !== undefined && session.peers.has(slotId);
+        if (!inGrace && !inPeers) {
+          sendTo(ws, { type: 'error', code: 'PEER_NOT_FOUND' }, peerId, sid);
+          logEvent({
+            event: 'session_rejoin_rejected',
+            level: 'warn',
+            category: 'session',
+            sessionId: sid,
+            peerId,
+            details: {
+              reason: 'peer_not_found',
+            },
+          });
           break;
         }
 
-        if (rejoiningOldPeerId) {
-          // Cancel the grace timer
-          const timer = session.graceTimers.get(rejoiningOldPeerId);
+        const role = session.peerRoles.get(slotId) ?? 'viewer';
+
+        if (inGrace) {
+          const timer = session.graceTimers.get(slotId);
           if (timer) clearTimeout(timer);
-          session.graceTimers.delete(rejoiningOldPeerId);
-
-          // Remove from disconnected set
-          session.disconnectedPeers.delete(rejoiningOldPeerId);
-          peerSession.delete(rejoiningOldPeerId);
-
-          // Restore the old peer's role
-          const role = session.peerRoles.get(rejoiningOldPeerId) ?? 'viewer';
-          session.peerRoles.delete(rejoiningOldPeerId);
-
-          // Register new connection with the restored role
-          session.peers.set(peerId, ws);
-          session.peerRoles.set(peerId, role);
-          peerSession.set(peerId, sid);
+          session.graceTimers.delete(slotId);
+          session.disconnectedPeers.delete(slotId);
+          session.peers.set(slotId, ws);
+          peerSession.set(slotId, sid);
           session.expiresAt = undefined;
           session.rejoinCount += 1;
+          peerId = slotId;
 
-          if (role === 'tutor') {
-            session.tutorPeerId = peerId;
-          }
+          const buffered = session.peerBuffers.get(slotId) ?? [];
+          session.peerBuffers.delete(slotId);
 
-          // Flush buffered messages intended for the old peerId
-          const buffered = session.peerBuffers.get(rejoiningOldPeerId) ?? [];
-          session.peerBuffers.delete(rejoiningOldPeerId);
-
-          // Send acknowledgement first, then flush buffer
-          sendTo(ws, { type: 'session_rejoined', sessionId: sid, bufferedCount: buffered.length }, peerId, sid);
-
+          sendTo(ws, { type: 'session_rejoined', sessionId: sid, peerId: slotId, bufferedCount: buffered.length }, slotId, sid);
           for (const msg of buffered) {
-            sendTo(ws, msg, peerId, sid);
+            sendTo(ws, msg, slotId, sid);
           }
 
           logEvent({
             event: 'session_rejoined',
             category: 'session',
             direction: 'outbound',
-            peerId,
+            peerId: slotId,
             sessionId: sid,
             role,
             details: {
-              restoredFromPeerId: rejoiningOldPeerId,
               flushedBufferedMessages: buffered.length,
             },
           });
+          break;
         }
+
+        if (session.peers.get(slotId) === ws) {
+          sendTo(ws, { type: 'session_rejoined', sessionId: sid, peerId: slotId, bufferedCount: 0 }, slotId, sid);
+          logEvent({
+            event: 'session_rejoined',
+            category: 'session',
+            direction: 'outbound',
+            peerId: slotId,
+            sessionId: sid,
+            role,
+            details: {
+              flushedBufferedMessages: 0,
+              alreadyActive: true,
+            },
+          });
+          break;
+        }
+
+        session.peers.set(slotId, ws);
+        peerSession.set(slotId, sid);
+        peerId = slotId;
+        sendTo(ws, { type: 'session_rejoined', sessionId: sid, peerId: slotId, bufferedCount: 0 }, slotId, sid);
+        logEvent({
+          event: 'session_rejoined',
+          category: 'session',
+          direction: 'outbound',
+          peerId: slotId,
+          sessionId: sid,
+          role,
+          details: {
+            flushedBufferedMessages: 0,
+            supersededSocket: true,
+          },
+        });
         break;
       }
 
@@ -713,6 +724,10 @@ wss.on('connection', (ws: WebSocket) => {
 
     if (!sid) return;
     if (!session) return;
+
+    // Only the socket that currently owns this slot starts its grace period.
+    // A socket superseded by a reconnect no longer owns the slot, so its close is a no-op.
+    if (session.peers.get(peerId) !== ws) return;
 
     // Remove from active peers map
     session.peers.delete(peerId);

@@ -13,20 +13,45 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const inbox = new WeakMap<WebSocket, Array<Record<string, unknown>>>();
+const waiters = new WeakMap<WebSocket, Array<(message: Record<string, unknown>) => void>>();
+
+function track(ws: WebSocket): void {
+  if (inbox.has(ws)) return;
+  inbox.set(ws, []);
+  waiters.set(ws, []);
+  ws.on('message', (data) => {
+    const message = JSON.parse(data.toString()) as Record<string, unknown>;
+    const pending = waiters.get(ws);
+    const resolve = pending?.shift();
+    if (resolve) {
+      resolve(message);
+      return;
+    }
+    inbox.get(ws)?.push(message);
+  });
+}
+
 function connect(): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(SERVER_URL);
-    ws.once('open', () => resolve(ws));
+    ws.once('open', () => {
+      track(ws);
+      resolve(ws);
+    });
     ws.once('error', reject);
   });
 }
 
 function nextMessage(ws: WebSocket): Promise<Record<string, unknown>> {
+  track(ws);
+  const queued = inbox.get(ws)?.shift();
+  if (queued) return Promise.resolve(queued);
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('Timeout waiting for message')), 5000);
-    ws.once('message', (data) => {
+    waiters.get(ws)?.push((message) => {
       clearTimeout(timer);
-      resolve(JSON.parse(data.toString()) as Record<string, unknown>);
+      resolve(message);
     });
     ws.once('error', (err) => {
       clearTimeout(timer);
@@ -300,7 +325,7 @@ describe('rate fields relay', () => {
 });
 
 describe('reconnect grace period', () => {
-  test('peer can rejoin within 30s grace period and receive buffered messages', async () => {
+  test('peer rejoins its own slot by peerId and receives buffered messages', async () => {
     // Setup: tutor creates session, viewer joins
     const tutor = await connect();
     send(tutor, { type: 'create_session' });
@@ -310,33 +335,30 @@ describe('reconnect grace period', () => {
     const viewer = await connect();
     send(viewer, { type: 'join_session', sessionId });
     await nextMessage(tutor); // viewer_joined
+    const viewerCreated = await nextMessage(viewer); // session_created
+    const viewerPeerId = viewerCreated.peerId as string;
 
     // Tutor sends an offer while viewer is about to disconnect
     const sdp = { type: 'offer', sdp: 'v=0\r\nreconnect-test' };
 
     // Close viewer connection to trigger grace period
     viewer.close();
-
-    // Wait briefly for close event to be processed
     await sleep(200);
 
     // Tutor sends offer — viewer is gone, message should be buffered
     send(tutor, { type: 'offer', sessionId, sdp });
+    await sleep(200);
 
-    // Wait 2 seconds (well within 30s grace period)
-    await sleep(2000);
-
-    // Viewer reconnects with rejoin_session
+    // Viewer reconnects with its own peerId
     const viewerNew = await connect();
-    send(viewerNew, { type: 'rejoin_session', sessionId });
+    send(viewerNew, { type: 'rejoin_session', sessionId, peerId: viewerPeerId });
 
-    // First message should be session_rejoined confirmation
     const rejoinedMsg = await nextMessage(viewerNew);
     expect(rejoinedMsg.type).toBe('session_rejoined');
     expect(rejoinedMsg.sessionId).toBe(sessionId);
+    expect(rejoinedMsg.peerId).toBe(viewerPeerId);
     expect(rejoinedMsg.bufferedCount).toBe(1);
 
-    // Then receive the buffered offer
     const bufferedMsg = await nextMessage(viewerNew);
     expect(bufferedMsg.type).toBe('offer');
     expect(bufferedMsg.sdp).toEqual(sdp);
@@ -345,9 +367,171 @@ describe('reconnect grace period', () => {
     viewerNew.close();
   }, 15000);
 
+  test('each peer restores its own slot, buffer and never the first disconnected peer\'s', async () => {
+    const tutor = await connect();
+    send(tutor, { type: 'create_session' });
+    const created = await nextMessage(tutor);
+    const sessionId = created.sessionId as string;
+    const tutorPeerId = created.peerId as string;
+
+    const viewer = await connect();
+    send(viewer, { type: 'join_session', sessionId });
+    await nextMessage(tutor); // viewer_joined
+    const viewerCreated = await nextMessage(viewer); // session_created
+    const viewerPeerId = viewerCreated.peerId as string;
+    expect(viewerPeerId).not.toBe(tutorPeerId);
+
+    // The two-peer cap means only one buffer can be filled while both slots sit in
+    // grace: a peer must be connected to relay, and reconnecting flushes its own
+    // buffer. So the tutor disconnects first and the still-connected viewer relays an
+    // answer into the tutor's buffer, making the tutor the FIRST disconnected slot
+    // and the one carrying a distinct message.
+    const answer = { type: 'answer', sdp: 'v=0\r\nfor-tutor' };
+    tutor.close();
+    await sleep(200);
+    send(viewer, { type: 'answer', sessionId, sdp: answer });
+    await sleep(200);
+    viewer.close();
+    await sleep(200);
+
+    // Viewer reconnects first. The first disconnected slot is the tutor, whose buffer
+    // holds the answer. The viewer must restore its OWN slot: no buffered answer.
+    const viewerNew = await connect();
+    send(viewerNew, { type: 'rejoin_session', sessionId, peerId: viewerPeerId });
+    const viewerRejoined = await nextMessage(viewerNew);
+    expect(viewerRejoined.type).toBe('session_rejoined');
+    expect(viewerRejoined.peerId).toBe(viewerPeerId);
+    expect(viewerRejoined.bufferedCount).toBe(0);
+    // Prove nothing foreign was flushed: a ping returns a pong, not the tutor's answer.
+    send(viewerNew, { type: 'ping' });
+    const afterRejoin = await nextMessage(viewerNew);
+    expect(afterRejoin.type).toBe('pong');
+
+    // Give the reconnected viewer its own buffered offer, then restore the tutor.
+    const offer = { type: 'offer', sdp: 'v=0\r\nfor-viewer' };
+    viewerNew.close();
+    await sleep(200);
+
+    // Tutor reconnects with its own peerId and receives only its buffered answer.
+    const tutorNew = await connect();
+    send(tutorNew, { type: 'rejoin_session', sessionId, peerId: tutorPeerId });
+    const tutorRejoined = await nextMessage(tutorNew);
+    expect(tutorRejoined.type).toBe('session_rejoined');
+    expect(tutorRejoined.peerId).toBe(tutorPeerId);
+    expect(tutorRejoined.bufferedCount).toBe(1);
+    const tutorBuffered = await nextMessage(tutorNew);
+    expect(tutorBuffered.type).toBe('answer');
+    expect(tutorBuffered.sdp).toEqual(answer);
+
+    // The restored tutor can now buffer a distinct offer for the viewer's slot.
+    send(tutorNew, { type: 'offer', sessionId, sdp: offer });
+    await sleep(200);
+    const viewerLast = await connect();
+    send(viewerLast, { type: 'rejoin_session', sessionId, peerId: viewerPeerId });
+    const viewerLastRejoined = await nextMessage(viewerLast);
+    expect(viewerLastRejoined.type).toBe('session_rejoined');
+    expect(viewerLastRejoined.peerId).toBe(viewerPeerId);
+    expect(viewerLastRejoined.bufferedCount).toBe(1);
+    const viewerLastBuffered = await nextMessage(viewerLast);
+    expect(viewerLastBuffered.type).toBe('offer');
+    expect(viewerLastBuffered.sdp).toEqual(offer);
+
+    tutorNew.close();
+    viewerLast.close();
+  }, 20000);
+
+  test('rejoin with unknown peerId returns PEER_NOT_FOUND and leaves the grace slot intact', async () => {
+    const tutor = await connect();
+    send(tutor, { type: 'create_session' });
+    const created = await nextMessage(tutor);
+    const sessionId = created.sessionId as string;
+
+    const viewer = await connect();
+    send(viewer, { type: 'join_session', sessionId });
+    await nextMessage(tutor); // viewer_joined
+    const viewerCreated = await nextMessage(viewer);
+    const viewerPeerId = viewerCreated.peerId as string;
+
+    const sdp = { type: 'offer', sdp: 'v=0\r\nintact' };
+    viewer.close();
+    await sleep(200);
+    send(tutor, { type: 'offer', sessionId, sdp });
+    await sleep(200);
+
+    // Unknown peerId: rejected, every slot untouched.
+    const stranger = await connect();
+    send(stranger, { type: 'rejoin_session', sessionId, peerId: 'not-a-real-slot' });
+    const unknownErr = await nextMessage(stranger);
+    expect(unknownErr.type).toBe('error');
+    expect(unknownErr.code).toBe('PEER_NOT_FOUND');
+
+    // Missing peerId: same rejection.
+    send(stranger, { type: 'rejoin_session', sessionId });
+    const missingErr = await nextMessage(stranger);
+    expect(missingErr.type).toBe('error');
+    expect(missingErr.code).toBe('PEER_NOT_FOUND');
+    stranger.close();
+
+    // The real owner can still restore the untouched grace slot and its buffer.
+    const viewerNew = await connect();
+    send(viewerNew, { type: 'rejoin_session', sessionId, peerId: viewerPeerId });
+    const rejoined = await nextMessage(viewerNew);
+    expect(rejoined.type).toBe('session_rejoined');
+    expect(rejoined.peerId).toBe(viewerPeerId);
+    expect(rejoined.bufferedCount).toBe(1);
+    const buffered = await nextMessage(viewerNew);
+    expect(buffered.type).toBe('offer');
+    expect(buffered.sdp).toEqual(sdp);
+
+    tutor.close();
+    viewerNew.close();
+  }, 15000);
+
+  test('a repeat rejoin on the already restored socket acks without re-flushing', async () => {
+    const tutor = await connect();
+    send(tutor, { type: 'create_session' });
+    const created = await nextMessage(tutor);
+    const sessionId = created.sessionId as string;
+
+    const viewer = await connect();
+    send(viewer, { type: 'join_session', sessionId });
+    await nextMessage(tutor); // viewer_joined
+    const viewerCreated = await nextMessage(viewer);
+    const viewerPeerId = viewerCreated.peerId as string;
+
+    const sdp = { type: 'offer', sdp: 'v=0\r\nonce' };
+    viewer.close();
+    await sleep(200);
+    send(tutor, { type: 'offer', sessionId, sdp });
+    await sleep(200);
+
+    const viewerNew = await connect();
+    send(viewerNew, { type: 'rejoin_session', sessionId, peerId: viewerPeerId });
+    const rejoined = await nextMessage(viewerNew);
+    expect(rejoined.type).toBe('session_rejoined');
+    expect(rejoined.bufferedCount).toBe(1);
+    const buffered = await nextMessage(viewerNew);
+    expect(buffered.type).toBe('offer');
+    expect(buffered.sdp).toEqual(sdp);
+
+    // Second rejoin on the same, already active socket: ack with no re-delivery.
+    send(viewerNew, { type: 'rejoin_session', sessionId, peerId: viewerPeerId });
+    const second = await nextMessage(viewerNew);
+    expect(second.type).toBe('session_rejoined');
+    expect(second.peerId).toBe(viewerPeerId);
+    expect(second.bufferedCount).toBe(0);
+    // Confirm the buffered offer was not sent again.
+    send(viewerNew, { type: 'ping' });
+    const after = await nextMessage(viewerNew);
+    expect(after.type).toBe('pong');
+
+    tutor.close();
+    viewerNew.close();
+  }, 15000);
+
   test('rejoin fails with SESSION_NOT_FOUND for unknown session', async () => {
     const ws = await connect();
-    send(ws, { type: 'rejoin_session', sessionId: 'nonexistent-session-id' });
+    send(ws, { type: 'rejoin_session', sessionId: 'nonexistent-session-id', peerId: 'whatever' });
     const msg = await nextMessage(ws);
     expect(msg.type).toBe('error');
     expect(msg.code).toBe('SESSION_NOT_FOUND');
