@@ -337,6 +337,7 @@ describe('reconnect grace period', () => {
     await nextMessage(tutor); // viewer_joined
     const viewerCreated = await nextMessage(viewer); // session_created
     const viewerPeerId = viewerCreated.peerId as string;
+    const viewerToken = viewerCreated.rejoinToken as string;
 
     // Tutor sends an offer while viewer is about to disconnect
     const sdp = { type: 'offer', sdp: 'v=0\r\nreconnect-test' };
@@ -351,12 +352,13 @@ describe('reconnect grace period', () => {
 
     // Viewer reconnects with its own peerId
     const viewerNew = await connect();
-    send(viewerNew, { type: 'rejoin_session', sessionId, peerId: viewerPeerId });
+    send(viewerNew, { type: 'rejoin_session', sessionId, peerId: viewerPeerId, rejoinToken: viewerToken });
 
     const rejoinedMsg = await nextMessage(viewerNew);
     expect(rejoinedMsg.type).toBe('session_rejoined');
     expect(rejoinedMsg.sessionId).toBe(sessionId);
     expect(rejoinedMsg.peerId).toBe(viewerPeerId);
+    expect(rejoinedMsg.rejoinToken).toBe(viewerToken);
     expect(rejoinedMsg.bufferedCount).toBe(1);
 
     const bufferedMsg = await nextMessage(viewerNew);
@@ -373,13 +375,16 @@ describe('reconnect grace period', () => {
     const created = await nextMessage(tutor);
     const sessionId = created.sessionId as string;
     const tutorPeerId = created.peerId as string;
+    const tutorToken = created.rejoinToken as string;
 
     const viewer = await connect();
     send(viewer, { type: 'join_session', sessionId });
     await nextMessage(tutor); // viewer_joined
     const viewerCreated = await nextMessage(viewer); // session_created
     const viewerPeerId = viewerCreated.peerId as string;
+    const viewerToken = viewerCreated.rejoinToken as string;
     expect(viewerPeerId).not.toBe(tutorPeerId);
+    expect(viewerToken).not.toBe(tutorToken);
 
     // The two-peer cap means only one buffer can be filled while both slots sit in
     // grace: a peer must be connected to relay, and reconnecting flushes its own
@@ -397,7 +402,7 @@ describe('reconnect grace period', () => {
     // Viewer reconnects first. The first disconnected slot is the tutor, whose buffer
     // holds the answer. The viewer must restore its OWN slot: no buffered answer.
     const viewerNew = await connect();
-    send(viewerNew, { type: 'rejoin_session', sessionId, peerId: viewerPeerId });
+    send(viewerNew, { type: 'rejoin_session', sessionId, peerId: viewerPeerId, rejoinToken: viewerToken });
     const viewerRejoined = await nextMessage(viewerNew);
     expect(viewerRejoined.type).toBe('session_rejoined');
     expect(viewerRejoined.peerId).toBe(viewerPeerId);
@@ -414,7 +419,7 @@ describe('reconnect grace period', () => {
 
     // Tutor reconnects with its own peerId and receives only its buffered answer.
     const tutorNew = await connect();
-    send(tutorNew, { type: 'rejoin_session', sessionId, peerId: tutorPeerId });
+    send(tutorNew, { type: 'rejoin_session', sessionId, peerId: tutorPeerId, rejoinToken: tutorToken });
     const tutorRejoined = await nextMessage(tutorNew);
     expect(tutorRejoined.type).toBe('session_rejoined');
     expect(tutorRejoined.peerId).toBe(tutorPeerId);
@@ -427,7 +432,7 @@ describe('reconnect grace period', () => {
     send(tutorNew, { type: 'offer', sessionId, sdp: offer });
     await sleep(200);
     const viewerLast = await connect();
-    send(viewerLast, { type: 'rejoin_session', sessionId, peerId: viewerPeerId });
+    send(viewerLast, { type: 'rejoin_session', sessionId, peerId: viewerPeerId, rejoinToken: viewerToken });
     const viewerLastRejoined = await nextMessage(viewerLast);
     expect(viewerLastRejoined.type).toBe('session_rejoined');
     expect(viewerLastRejoined.peerId).toBe(viewerPeerId);
@@ -451,6 +456,7 @@ describe('reconnect grace period', () => {
     await nextMessage(tutor); // viewer_joined
     const viewerCreated = await nextMessage(viewer);
     const viewerPeerId = viewerCreated.peerId as string;
+    const viewerToken = viewerCreated.rejoinToken as string;
 
     const sdp = { type: 'offer', sdp: 'v=0\r\nintact' };
     viewer.close();
@@ -458,9 +464,9 @@ describe('reconnect grace period', () => {
     send(tutor, { type: 'offer', sessionId, sdp });
     await sleep(200);
 
-    // Unknown peerId: rejected, every slot untouched.
+    // Unknown peerId: rejected before any token check, every slot untouched.
     const stranger = await connect();
-    send(stranger, { type: 'rejoin_session', sessionId, peerId: 'not-a-real-slot' });
+    send(stranger, { type: 'rejoin_session', sessionId, peerId: 'not-a-real-slot', rejoinToken: viewerToken });
     const unknownErr = await nextMessage(stranger);
     expect(unknownErr.type).toBe('error');
     expect(unknownErr.code).toBe('PEER_NOT_FOUND');
@@ -474,7 +480,7 @@ describe('reconnect grace period', () => {
 
     // The real owner can still restore the untouched grace slot and its buffer.
     const viewerNew = await connect();
-    send(viewerNew, { type: 'rejoin_session', sessionId, peerId: viewerPeerId });
+    send(viewerNew, { type: 'rejoin_session', sessionId, peerId: viewerPeerId, rejoinToken: viewerToken });
     const rejoined = await nextMessage(viewerNew);
     expect(rejoined.type).toBe('session_rejoined');
     expect(rejoined.peerId).toBe(viewerPeerId);
@@ -498,6 +504,7 @@ describe('reconnect grace period', () => {
     await nextMessage(tutor); // viewer_joined
     const viewerCreated = await nextMessage(viewer);
     const viewerPeerId = viewerCreated.peerId as string;
+    const viewerToken = viewerCreated.rejoinToken as string;
 
     const sdp = { type: 'offer', sdp: 'v=0\r\nonce' };
     viewer.close();
@@ -506,7 +513,7 @@ describe('reconnect grace period', () => {
     await sleep(200);
 
     const viewerNew = await connect();
-    send(viewerNew, { type: 'rejoin_session', sessionId, peerId: viewerPeerId });
+    send(viewerNew, { type: 'rejoin_session', sessionId, peerId: viewerPeerId, rejoinToken: viewerToken });
     const rejoined = await nextMessage(viewerNew);
     expect(rejoined.type).toBe('session_rejoined');
     expect(rejoined.bufferedCount).toBe(1);
@@ -515,7 +522,7 @@ describe('reconnect grace period', () => {
     expect(buffered.sdp).toEqual(sdp);
 
     // Second rejoin on the same, already active socket: ack with no re-delivery.
-    send(viewerNew, { type: 'rejoin_session', sessionId, peerId: viewerPeerId });
+    send(viewerNew, { type: 'rejoin_session', sessionId, peerId: viewerPeerId, rejoinToken: viewerToken });
     const second = await nextMessage(viewerNew);
     expect(second.type).toBe('session_rejoined');
     expect(second.peerId).toBe(viewerPeerId);
@@ -524,6 +531,104 @@ describe('reconnect grace period', () => {
     send(viewerNew, { type: 'ping' });
     const after = await nextMessage(viewerNew);
     expect(after.type).toBe('pong');
+
+    tutor.close();
+    viewerNew.close();
+  }, 15000);
+
+  test('one peer\'s token cannot restore another peer\'s slot', async () => {
+    const tutor = await connect();
+    send(tutor, { type: 'create_session' });
+    const created = await nextMessage(tutor);
+    const sessionId = created.sessionId as string;
+    const tutorPeerId = created.peerId as string;
+    const tutorToken = created.rejoinToken as string;
+
+    const viewer = await connect();
+    send(viewer, { type: 'join_session', sessionId });
+    await nextMessage(tutor); // viewer_joined
+    const viewerCreated = await nextMessage(viewer);
+    const viewerToken = viewerCreated.rejoinToken as string;
+
+    // Buffer an answer for the tutor's slot, then leave both slots in grace.
+    const answer = { type: 'answer', sdp: 'v=0\r\nfor-tutor-slot' };
+    tutor.close();
+    await sleep(200);
+    send(viewer, { type: 'answer', sessionId, sdp: answer });
+    await sleep(200);
+    viewer.close();
+    await sleep(200);
+
+    // The viewer's token presented with the tutor's slot id is unauthorized.
+    const attacker = await connect();
+    send(attacker, { type: 'rejoin_session', sessionId, peerId: tutorPeerId, rejoinToken: viewerToken });
+    const denied = await nextMessage(attacker);
+    expect(denied.type).toBe('error');
+    expect(denied.code).toBe('REJOIN_UNAUTHORIZED');
+    attacker.close();
+
+    // The tutor's own token still restores its untouched slot and buffered answer.
+    const tutorNew = await connect();
+    send(tutorNew, { type: 'rejoin_session', sessionId, peerId: tutorPeerId, rejoinToken: tutorToken });
+    const tutorRejoined = await nextMessage(tutorNew);
+    expect(tutorRejoined.type).toBe('session_rejoined');
+    expect(tutorRejoined.peerId).toBe(tutorPeerId);
+    expect(tutorRejoined.bufferedCount).toBe(1);
+    const tutorBuffered = await nextMessage(tutorNew);
+    expect(tutorBuffered.type).toBe('answer');
+    expect(tutorBuffered.sdp).toEqual(answer);
+
+    tutorNew.close();
+  }, 20000);
+
+  test('absent, empty and wrong tokens are rejected but leave the slot restorable', async () => {
+    const tutor = await connect();
+    send(tutor, { type: 'create_session' });
+    const created = await nextMessage(tutor);
+    const sessionId = created.sessionId as string;
+
+    const viewer = await connect();
+    send(viewer, { type: 'join_session', sessionId });
+    await nextMessage(tutor); // viewer_joined
+    const viewerCreated = await nextMessage(viewer);
+    const viewerPeerId = viewerCreated.peerId as string;
+    const viewerToken = viewerCreated.rejoinToken as string;
+    const wrongToken = (viewerToken[0] === '0' ? '1' : '0') + viewerToken.slice(1);
+
+    const sdp = { type: 'offer', sdp: 'v=0\r\nguarded' };
+    viewer.close();
+    await sleep(200);
+    send(tutor, { type: 'offer', sessionId, sdp });
+    await sleep(200);
+
+    // Absent, empty and wrong-but-same-length tokens are each unauthorized.
+    const stranger = await connect();
+    send(stranger, { type: 'rejoin_session', sessionId, peerId: viewerPeerId });
+    const absent = await nextMessage(stranger);
+    expect(absent.code).toBe('REJOIN_UNAUTHORIZED');
+    send(stranger, { type: 'rejoin_session', sessionId, peerId: viewerPeerId, rejoinToken: '' });
+    const empty = await nextMessage(stranger);
+    expect(empty.code).toBe('REJOIN_UNAUTHORIZED');
+    send(stranger, { type: 'rejoin_session', sessionId, peerId: viewerPeerId, rejoinToken: wrongToken });
+    const wrong = await nextMessage(stranger);
+    expect(wrong.code).toBe('REJOIN_UNAUTHORIZED');
+    send(stranger, { type: 'rejoin_session', sessionId, peerId: viewerPeerId, rejoinToken: 'ab' });
+    const short = await nextMessage(stranger);
+    expect(short.code).toBe('REJOIN_UNAUTHORIZED');
+    send(stranger, { type: 'rejoin_session', sessionId, peerId: viewerPeerId, rejoinToken: `é${viewerToken.slice(1)}` });
+    const multibyte = await nextMessage(stranger);
+    expect(multibyte.code).toBe('REJOIN_UNAUTHORIZED');
+    stranger.close();
+
+    // The owner's token still restores the untouched slot and its buffer.
+    const viewerNew = await connect();
+    send(viewerNew, { type: 'rejoin_session', sessionId, peerId: viewerPeerId, rejoinToken: viewerToken });
+    const rejoined = await nextMessage(viewerNew);
+    expect(rejoined.type).toBe('session_rejoined');
+    expect(rejoined.bufferedCount).toBe(1);
+    const buffered = await nextMessage(viewerNew);
+    expect(buffered.type).toBe('offer');
+    expect(buffered.sdp).toEqual(sdp);
 
     tutor.close();
     viewerNew.close();

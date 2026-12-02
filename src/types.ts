@@ -73,6 +73,8 @@ export interface RejoinSessionMessage {
   sessionId: string;
   /** Stable slot id to restore — the peerId handed out on create/join. */
   peerId: string;
+  /** Per-membership secret proving ownership of the slot, issued in session_created. */
+  rejoinToken: string;
 }
 
 export type InboundMessage =
@@ -98,6 +100,8 @@ export interface SessionCreatedMessage {
   sessionId: string;
   /** Stable slot id for this membership — echoed back in rejoin_session. */
   peerId: string;
+  /** Per-membership secret the client presents in rejoin_session to prove ownership. */
+  rejoinToken: string;
   iceServers?: IceServer[];
   /** Echoed from create_session.mintUrl — forwarded to both tutor and viewer. */
   mintUrl?: string;
@@ -124,6 +128,8 @@ export interface SessionRejoinedMessage {
   sessionId: string;
   /** The stable slot id that was restored. */
   peerId: string;
+  /** The same per-membership secret, echoed so the client can keep it after a reconnect. */
+  rejoinToken: string;
   bufferedCount: number;
 }
 
@@ -189,6 +195,8 @@ export interface SessionRecord {
   graceTimers: Map<string, ReturnType<typeof setTimeout>>;
   // Peer roles: map peerId -> 'tutor' | 'viewer'
   peerRoles: Map<string, 'tutor' | 'viewer'>;
+  // Per-membership rejoin secrets keyed by peerId, created on create/join and deleted with the slot
+  peerRejoinTokens: Map<string, string>;
   // Analytics timing and counters for session-level insights
   createdAtMs: number;
   firstViewerJoinedAtMs?: number;
