@@ -54,6 +54,18 @@ function generateSessionId(): string {
   return id;
 }
 
+function generateRejoinToken(): string {
+  return crypto.randomBytes(32).toString('hex');
+}
+
+function rejoinTokensMatch(stored: string, presented: unknown): boolean {
+  if (typeof presented !== 'string' || presented.length === 0) return false;
+  const storedBytes = Buffer.from(stored);
+  const presentedBytes = Buffer.from(presented);
+  if (presentedBytes.length !== storedBytes.length) return false;
+  return crypto.timingSafeEqual(presentedBytes, storedBytes);
+}
+
 function log(entry: LogEntry): void {
   process.stdout.write(JSON.stringify(entry) + '\n');
 }
@@ -302,6 +314,7 @@ wss.on('connection', (ws: WebSocket) => {
         const rateSatsPerInterval = message.rateSatsPerInterval ?? 2;
         const intervalSeconds = message.intervalSeconds ?? 10;
         const freeSeconds = readFreeSeconds(message.freeSeconds);
+        const tutorRejoinToken = generateRejoinToken();
         const session: SessionRecord = {
           peers: new Map([[peerId, ws]]),
           disconnectedPeers: new Set(),
@@ -314,6 +327,7 @@ wss.on('connection', (ws: WebSocket) => {
           freeSeconds,
           graceTimers: new Map(),
           peerRoles: new Map([[peerId, 'tutor']]),
+          peerRejoinTokens: new Map([[peerId, tutorRejoinToken]]),
           createdAtMs: Date.now(),
           viewerJoinCount: 0,
           rejoinCount: 0,
@@ -328,6 +342,7 @@ wss.on('connection', (ws: WebSocket) => {
           type: 'session_created',
           sessionId: newSessionId,
           peerId,
+          rejoinToken: tutorRejoinToken,
           iceServers: buildIceServers(peerId),
           ...(mintUrl ? { mintUrl } : {}),
           rateSatsPerInterval,
@@ -380,6 +395,7 @@ wss.on('connection', (ws: WebSocket) => {
             session.disconnectedPeers.delete(disconnectedPeerId);
             session.peerRoles.delete(disconnectedPeerId);
             session.peerBuffers.delete(disconnectedPeerId);
+            session.peerRejoinTokens.delete(disconnectedPeerId);
             peerSession.delete(disconnectedPeerId);
             logEvent({
               event: 'stale_viewer_evicted',
@@ -409,8 +425,10 @@ wss.on('connection', (ws: WebSocket) => {
           });
           break;
         }
+        const viewerRejoinToken = generateRejoinToken();
         session.peers.set(peerId, ws);
         session.peerRoles.set(peerId, 'viewer');
+        session.peerRejoinTokens.set(peerId, viewerRejoinToken);
         peerSession.set(peerId, sid);
         session.viewerJoinCount += 1;
         if (!session.firstViewerJoinedAtMs) {
@@ -436,6 +454,7 @@ wss.on('connection', (ws: WebSocket) => {
           type: 'session_created',
           sessionId: sid,
           peerId,
+          rejoinToken: viewerRejoinToken,
           iceServers: buildIceServers(peerId),
           ...(session.mintUrl ? { mintUrl: session.mintUrl } : {}),
           rateSatsPerInterval: session.rateSatsPerInterval ?? 2,
@@ -587,7 +606,7 @@ wss.on('connection', (ws: WebSocket) => {
       }
 
       case 'rejoin_session': {
-        const { sessionId: sid, peerId: slotId } = message;
+        const { sessionId: sid, peerId: slotId, rejoinToken: presentedToken } = message;
         const session = sessions.get(sid);
         if (!session) {
           sendTo(ws, { type: 'error', code: 'SESSION_NOT_FOUND', message: `Session ${sid} not found or expired` }, peerId, sid);
@@ -621,6 +640,22 @@ wss.on('connection', (ws: WebSocket) => {
           break;
         }
 
+        const storedToken = session.peerRejoinTokens.get(slotId);
+        if (typeof storedToken !== 'string' || !rejoinTokensMatch(storedToken, presentedToken)) {
+          sendTo(ws, { type: 'error', code: 'REJOIN_UNAUTHORIZED' }, peerId, sid);
+          logEvent({
+            event: 'session_rejoin_rejected',
+            level: 'warn',
+            category: 'session',
+            sessionId: sid,
+            peerId,
+            details: {
+              reason: 'unauthorized',
+            },
+          });
+          break;
+        }
+
         const role = session.peerRoles.get(slotId) ?? 'viewer';
 
         if (inGrace) {
@@ -637,7 +672,7 @@ wss.on('connection', (ws: WebSocket) => {
           const buffered = session.peerBuffers.get(slotId) ?? [];
           session.peerBuffers.delete(slotId);
 
-          sendTo(ws, { type: 'session_rejoined', sessionId: sid, peerId: slotId, bufferedCount: buffered.length }, slotId, sid);
+          sendTo(ws, { type: 'session_rejoined', sessionId: sid, peerId: slotId, rejoinToken: presentedToken, bufferedCount: buffered.length }, slotId, sid);
           for (const msg of buffered) {
             sendTo(ws, msg, slotId, sid);
           }
@@ -657,7 +692,7 @@ wss.on('connection', (ws: WebSocket) => {
         }
 
         if (session.peers.get(slotId) === ws) {
-          sendTo(ws, { type: 'session_rejoined', sessionId: sid, peerId: slotId, bufferedCount: 0 }, slotId, sid);
+          sendTo(ws, { type: 'session_rejoined', sessionId: sid, peerId: slotId, rejoinToken: presentedToken, bufferedCount: 0 }, slotId, sid);
           logEvent({
             event: 'session_rejoined',
             category: 'session',
@@ -676,7 +711,7 @@ wss.on('connection', (ws: WebSocket) => {
         session.peers.set(slotId, ws);
         peerSession.set(slotId, sid);
         peerId = slotId;
-        sendTo(ws, { type: 'session_rejoined', sessionId: sid, peerId: slotId, bufferedCount: 0 }, slotId, sid);
+        sendTo(ws, { type: 'session_rejoined', sessionId: sid, peerId: slotId, rejoinToken: presentedToken, bufferedCount: 0 }, slotId, sid);
         logEvent({
           event: 'session_rejoined',
           category: 'session',
@@ -752,6 +787,7 @@ wss.on('connection', (ws: WebSocket) => {
       session.disconnectedPeers.delete(peerId);
       session.peerRoles.delete(peerId);
       session.peerBuffers.delete(peerId);
+      session.peerRejoinTokens.delete(peerId);
       peerSession.delete(peerId);
 
       // If no more active or grace-period peers, evict session
