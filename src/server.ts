@@ -11,6 +11,7 @@ import {
   IceServer,
 } from './types';
 import { generateTurnCredentials } from './turn-credentials';
+import { createUsageReporter } from './usage-stats';
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 8080;
 const HOST = process.env.HOST ?? '0.0.0.0';
@@ -112,7 +113,7 @@ function logEvent(params: {
   });
 }
 
-function buildSessionSummary(session: SessionRecord, endedAtMs: number): Record<string, unknown> {
+function buildSessionSummary(session: SessionRecord, endedAtMs: number) {
   const createdAtMs = session.createdAtMs;
   const durationMs = Math.max(0, endedAtMs - createdAtMs);
   const billingStartedAtMs = session.firstViewerJoinedAtMs ?? createdAtMs;
@@ -140,6 +141,14 @@ function buildSessionSummary(session: SessionRecord, endedAtMs: number): Record<
     relayIceCandidateCount: session.relayIceCandidateCount,
     bufferedMessageCount: session.bufferedMessageCount,
   };
+}
+
+const usage = createUsageReporter(process.env.UMAMI_URL, process.env.UMAMI_WEBSITE_ID);
+
+function finishSession(sessionId: string, session: SessionRecord, endedAtMs: number, endedReason: string): void {
+  const details = { ...buildSessionSummary(session, endedAtMs), endedReason };
+  logEvent({ event: 'session_summary', category: 'session', sessionId, details });
+  usage.report(details);
 }
 
 function sendTo(ws: WebSocket, message: OutboundMessage, peerId: string, sessionId?: string): void {
@@ -592,15 +601,7 @@ wss.on('connection', (ws: WebSocket) => {
             reason: 'explicit_end_session',
           },
         });
-        logEvent({
-          event: 'session_summary',
-          category: 'session',
-          sessionId: sid,
-          details: {
-            ...buildSessionSummary(session, endedAtMs),
-            endedReason: 'explicit_end_session',
-          },
-        });
+        finishSession(sid, session, endedAtMs, 'explicit_end_session');
         sessions.delete(sid);
         break;
       }
@@ -793,15 +794,7 @@ wss.on('connection', (ws: WebSocket) => {
       // If no more active or grace-period peers, evict session
       if (session.peers.size === 0 && session.disconnectedPeers.size === 0) {
         const endedAtMs = Date.now();
-        logEvent({
-          event: 'session_summary',
-          category: 'session',
-          sessionId: sid,
-          details: {
-            ...buildSessionSummary(session, endedAtMs),
-            endedReason: 'grace_expired_all_peers',
-          },
-        });
+        finishSession(sid, session, endedAtMs, 'grace_expired_all_peers');
         sessions.delete(sid);
         logEvent({
           event: 'session_evicted',
@@ -857,27 +850,23 @@ function shutdown(signal: NodeJS.Signals): void {
       sendTo(peerWs, { type: 'session_ended' }, pid, sid);
     }
     for (const timer of session.graceTimers.values()) clearTimeout(timer);
-    logEvent({
-      event: 'session_summary',
-      category: 'session',
-      sessionId: sid,
-      details: { ...buildSessionSummary(session, endedAtMs), endedReason: 'server_shutdown' },
-    });
+    finishSession(sid, session, endedAtMs, 'server_shutdown');
   }
   sessions.clear();
   peerSession.clear();
 
   for (const client of wss.clients) client.close(1001, 'server shutting down');
 
-  const finish = () => {
+  const finish = async () => {
+    await usage.flush(1_000);
     logEvent({ event: 'server_stopped', category: 'system', peerId: 'server', role: 'server' });
     process.exit(0);
   };
   setTimeout(() => {
     for (const client of wss.clients) client.terminate();
-    finish();
+    void finish();
   }, SHUTDOWN_TIMEOUT_MS).unref();
-  wss.close(finish);
+  wss.close(() => void finish());
 }
 
 process.on('SIGTERM', shutdown);

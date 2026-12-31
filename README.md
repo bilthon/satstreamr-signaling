@@ -87,6 +87,23 @@ TURN integration (optional):
 - `TURN_SHARED_SECRET` (empty by default; when set, TURN credentials are added)
 - `TURN_HOST` (default: `localhost`)
 
+Usage statistics (optional, off by default):
+
+- `UMAMI_URL` and `UMAMI_WEBSITE_ID`. Both are needed.
+
+## Usage statistics
+
+When a session ends, the server can send one event to your Umami. Use a separate Umami website, because the events do not represent page visits.
+
+| Sent | Values |
+| --- | --- |
+| Event name | `session-connected`, `session-not-connected` (a viewer joined but WebRTC was never answered), `session-no-viewer` |
+| `duration` | A range such as `1-5 min`. Time with a viewer if one connected, otherwise the time open |
+| `rate`, `interval`, `free` | The streamer's settings |
+| `reconnected`, `ended` | `yes` or `no`, and `left`, `disconnected` or `server restart` |
+
+Session and peer ids, IP addresses, mints, invites, tokens and exact times are never sent. Payments do not pass through this server, so amounts are unknown. Umami failures do not affect sessions.
+
 ## Deployment
 
 Target: one Linux host running the signaling server under PM2, nginx for
